@@ -1571,7 +1571,7 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 		// 一次局域网 UDP 交换，毫秒级，跟插件配置页健康检查同一条通道。
 		// 修复：legacy 表能唯一定位这个实例 ⇒ **LAN 优先**，失败回落云端。
 		if lp := legacyPropsOf(d.Model); lp != nil {
-			if e, ok := lp[legacyKeyForInstance(ctx, d.Model, want)]; ok && e.Setter {
+			if e, ok := lp[legacyKeyForInstance(d.Model, want)]; ok && e.Setter {
 				if err := legacySwitchWrite(ctx, d, e.Prop, on, want); err == nil {
 					return nil
 				}
@@ -1614,25 +1614,62 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 // `siid.piid` 键。判据与 cloud_sync 配对命名互为镜像：
 //   配对：svcIID_prop → 实例名；这里：实例名 → 找"服务短名_属性名 == 实例名"的属性。
 // 云端规格是权威坐标（siid/piid 就从它来），legacy 表键与之对齐。
-func legacyKeyForInstance(ctx *plugin.Context, model, instance string) string {
-	typ, ok := lookupModelType(model)
-	if !ok {
+func legacyKeyForInstance(model, instance string) string {
+	lp := legacyPropsOf(model)
+	if lp == nil {
 		return ""
 	}
-	sp, err := loadMIoTSpec(ctx, typ)
-	if err != nil {
-		return ""
-	}
-	for _, svc := range sp.Services {
-		svcShort := strings.ReplaceAll(actionNameOf(svc.Type), "-", "_")
-		for _, pr := range svc.Properties {
-			propShort := strings.ReplaceAll(actionNameOf(pr.Type), "-", "_")
-			if svcShort+"_"+propShort == instance {
-				return fmt.Sprintf("%d.%d", svc.IID, pr.IID)
+	/*
+	 * ★★★ 2026-11-25（用户「配置指示灯点击了显示已生效实际还是打开状态，假动作」）：
+	 *
+	 * 上一版这里靠 `loadMIoTSpec` 反查 siid/piid —— 那要读云端规格缓存，
+	 * **失败就静默返回 ""** ⇒ `lp[""]` 不存在 ⇒ 整个 LAN 分支被跳过 ⇒ 回落云端
+	 * `prop/set` 写 3.1。而 device_switch.go 的注释早有实测结论：
+	 * 台灯固件对 3.1 的云端写入**不生效**（写 false 后 3.1 立刻又回 true，
+	 * 只有老协议 `set_wifi_led` 才真正控制指示灯）。
+	 *
+	 * 结果就是"平台记 executed、界面显示已生效，灯一动不动"——假动作。
+	 *
+	 * 修法：**不再依赖云端规格**，直接用 legacy 表自身反算实例名 ——
+	 * `svcInstanceNameFor` 正是状态回报时用的同一个函数（siid=3 ⇒ indicator_light_on），
+	 * 用它反查天然自洽，且纯本地、无网络、不会静默失败。
+	 */
+	// ① 主开关：平台实例名是能力名本身（switch）或空 —— 找 legacy 表里的 power。
+	if instance == "" || instance == "switch" {
+		for key, e := range lp {
+			if e.Setter && e.Prop == "power" {
+				return key
 			}
 		}
 	}
+	// ② 其余实例：按 svcInstanceNameFor 反算（与回报口径同一个函数）。
+	for key, e := range lp {
+		if !e.Setter {
+			continue
+		}
+		siid, _, ok := parseLegacyKey(key)
+		if !ok {
+			continue
+		}
+		if svcInstanceNameFor(siid, e.Prop) == instance {
+			return key
+		}
+	}
 	return ""
+}
+
+// parseLegacyKey 把 legacy 表的 "siid.piid" 键拆开（"3.1" ⇒ 3, 1）。
+func parseLegacyKey(key string) (siid, piid int, ok bool) {
+	dot := strings.IndexByte(key, '.')
+	if dot <= 0 || dot == len(key)-1 {
+		return 0, 0, false
+	}
+	s, e1 := strconv.Atoi(key[:dot])
+	p, e2 := strconv.Atoi(key[dot+1:])
+	if e1 != nil || e2 != nil {
+		return 0, 0, false
+	}
+	return s, p, true
 }
 
 // legacySwitchWrite 走老协议 LAN 通道写一个开关属性（set_<prop>），
@@ -1649,11 +1686,22 @@ func legacySwitchWrite(ctx *plugin.Context, d miioDevice, prop string, on bool, 
 	if _, err := miioExchange(ctx, d, tok, "set_"+prop, []string{word}); err != nil {
 		return err
 	}
-	// 回读真值再回报（与 legacy 分支同一纪律：报设备说的，不报我发的）。
+	/*
+	 * 回读真值再回报（与 legacy 分支同一纪律：报设备说的，不报我发的）。
+	 *
+	 * ★★ 2026-11-25（用户「显示已生效实际还是打开状态，假动作」）：
+	 * 光回报还不够 —— 若设备**没接受**这次写入，回读值就与目标不符，
+	 * 此时必须**如实报错**，绝不能因为"命令发出去了"就返回成功：
+	 * 那正是"界面说已生效、灯一动不动"的来源（合同 §5.3 禁止乐观确认）。
+	 */
 	truth := on
 	if got, gerr := legacyGetProp(ctx, d, tok, []string{prop}); gerr == nil {
 		if on2, ok := legacyPowerValue(got[prop]); ok {
 			truth = on2
+			if on2 != on {
+				return fmt.Errorf("设备未接受写入（%s：期望 %v，回读 %v）—— 该固件可能不支持这条写入路径",
+					prop, on, on2)
+			}
 		}
 	}
 	stateVal := map[string]any{"power": truth}
