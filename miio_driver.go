@@ -1563,6 +1563,22 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 		}
 		on := strings.EqualFold(cmd.Action, "turn_on")
 
+		// ★★ 2026-11-25（用户「局域网控制应该是毫秒切换才对的啊，插件配置页面
+		// 响应飞快这里怎么就改不对呢，掉个接口的事啊」）：
+		//
+		// 规格驱动此前**无条件走云端**（openCloudSession + prop/set ≈ 350ms+），
+		// 而台灯这类 legacy 设备的指示灯在老协议表里有现成的 `set_wifi_led` ——
+		// 一次局域网 UDP 交换，毫秒级，跟插件配置页健康检查同一条通道。
+		// 修复：legacy 表能唯一定位这个实例 ⇒ **LAN 优先**，失败回落云端。
+		if lp := legacyPropsOf(d.Model); lp != nil {
+			if e, ok := lp[legacyKeyForInstance(ctx, d.Model, want)]; ok && e.Setter {
+				if err := legacySwitchWrite(ctx, d, e.Prop, on, want); err == nil {
+					return nil
+				}
+				// LAN 失败不急着报错：继续走云端兜底（设备可能在但 UDP 抖动）。
+			}
+		}
+
 		// ① 精确匹配「服务名_属性名」（唯一正确解，见 specQualifiedMatches）。
 		for _, svc := range sp.Services {
 			for _, pr := range svc.Properties {
@@ -1592,6 +1608,64 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 		return fmt.Errorf("规格里找不到 bool 属性 %q", inst)
 	}
 	return fmt.Errorf("不支持的规格驱动能力 %q", cmd.Capability)
+}
+
+// legacyKeyForInstance 把平台实例名（indicator_light_on）反查成 legacy 表的
+// `siid.piid` 键。判据与 cloud_sync 配对命名互为镜像：
+//   配对：svcIID_prop → 实例名；这里：实例名 → 找"服务短名_属性名 == 实例名"的属性。
+// 云端规格是权威坐标（siid/piid 就从它来），legacy 表键与之对齐。
+func legacyKeyForInstance(ctx *plugin.Context, model, instance string) string {
+	typ, ok := lookupModelType(model)
+	if !ok {
+		return ""
+	}
+	sp, err := loadMIoTSpec(ctx, typ)
+	if err != nil {
+		return ""
+	}
+	for _, svc := range sp.Services {
+		svcShort := strings.ReplaceAll(actionNameOf(svc.Type), "-", "_")
+		for _, pr := range svc.Properties {
+			propShort := strings.ReplaceAll(actionNameOf(pr.Type), "-", "_")
+			if svcShort+"_"+propShort == instance {
+				return fmt.Sprintf("%d.%d", svc.IID, pr.IID)
+			}
+		}
+	}
+	return ""
+}
+
+// legacySwitchWrite 走老协议 LAN 通道写一个开关属性（set_<prop>），
+// 成功后按平台实例名回报状态行（回报口径与 writeBoolProp 一致）。
+func legacySwitchWrite(ctx *plugin.Context, d miioDevice, prop string, on bool, instance string) error {
+	tok, _, err := ctx.VaultBlobOpenDevice("miio_token", d.ExternalID)
+	if err != nil || len(tok) != 16 {
+		return errors.New("设备 token 不可用")
+	}
+	word := "off"
+	if on {
+		word = "on"
+	}
+	if _, err := miioExchange(ctx, d, tok, "set_"+prop, []string{word}); err != nil {
+		return err
+	}
+	// 回读真值再回报（与 legacy 分支同一纪律：报设备说的，不报我发的）。
+	truth := on
+	if got, gerr := legacyGetProp(ctx, d, tok, []string{prop}); gerr == nil {
+		if on2, ok := legacyPowerValue(got[prop]); ok {
+			truth = on2
+		}
+	}
+	stateVal := map[string]any{"power": truth}
+	stateBody := map[string]any{"switch": map[string]any{instance: stateVal}}
+	if perr := ctx.DeviceStatePublish(plugin.DeviceStateRequest{
+		ExternalID: d.ExternalID,
+		State:      stateBody,
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}); perr != nil {
+		ctx.LogWarn("hx-mi legacy 规格开关状态回报失败（device=%s inst=%s）：%v", d.ExternalID, instance, perr)
+	}
+	return nil
 }
 
 // writeBoolProp 往一个 bool 属性写值（云端 prop/set），并把 code≠0 当失败。
