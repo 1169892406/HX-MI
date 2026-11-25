@@ -376,6 +376,24 @@ func syncCloudDevices(ctx *plugin.Context) (map[string]int, error) {
 				pollSensor = summary["states"] < limit && !overBudget()
 			}
 		}
+		/*
+		 * ★★★ 2026-11-25（用户「卡片页面点击开关状态变化不刷新」+「假动作」）：
+		 *
+		 * 开关/插座类设备此前**完全不轮询** —— 平台状态行只在命令下发后更新，
+		 * 于是用户用手按了设备上的物理开关，平台毫不知情；卡片与详情显示旧值，
+		 * 点开关时前端按旧值算方向，发出去的是"再开一次"而不是"关"，设备纹丝不动。
+		 *
+		 * 独立预算：局域网 get_prop 实测 40ms 级，而云端读传感器是数百毫秒 ——
+		 * 挤在同一个 statePollBudget（12 台只给 4 个名额）里会被传感器全部吃掉
+		 * （实测：台灯状态行时间戳一直停在上一轮命令的时间）。这里给开关类单独
+		 * 配额，仍受 overBudget() 的 20s 墙钟上限约束。
+		 */
+		isSwitchLike := isLegacySwitchLike(c.Model)
+		pollSwitch := false
+		if isSwitchLike && !isSensorLikeModel(c.Model) && !isMedia &&
+			strings.TrimSpace(c.LocalIP) != "" {
+			pollSwitch = summary["switch_states"] < switchPollBudget && !overBudget()
+		}
 		if pollSensor && isMedia {
 			/*
 			 * 本地优先（2026-11-17）：音箱支持 `get_prop ["volume","mute"]`，
@@ -442,6 +460,22 @@ func syncCloudDevices(ctx *plugin.Context) (map[string]int, error) {
 				} else {
 					summary["states"]++
 				}
+			}
+		}
+		if pollSwitch {
+			// 一次 get_prop 把 power / wifi_led 一起读回来，主开关与指示灯
+			// 两个实例各自归位（三层形态），物理操作也能被平台感知到。
+			if st, serr := readLegacySwitchState(ctx, ds[index[external]], external); serr == nil && len(st) > 0 {
+				if perr := ctx.DeviceStatePublish(plugin.DeviceStateRequest{
+					ExternalID: external, State: st,
+					ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+				}); perr != nil {
+					ctx.LogWarn("hx-mi 开关状态轮询上报失败（device=%s）：%v", external, perr)
+				} else {
+					summary["switch_states"]++
+				}
+			} else if serr != nil {
+				ctx.LogWarn("hx-mi 开关状态轮询失败（device=%s model=%s）：%v", external, c.Model, serr)
 			}
 		}
 		if strings.TrimSpace(c.LocalIP) == "" && strings.Contains(strings.ToLower(c.Model), "sensor") {
@@ -959,6 +993,79 @@ func appendUnique(list []string, v string) []string {
 	return append(list, v)
 }
 
+// isLegacySwitchLike 判断这台设备是否是「老协议开关/插座类」——
+// 需要周期读状态，否则平台状态行只在命令后更新（物理操作感知不到）。
+func isLegacySwitchLike(model string) bool {
+	m := strings.ToLower(model)
+	if legacyPropsOf(model) == nil {
+		return false
+	}
+	for _, k := range []string{"plug", "switch", "socket", "strip"} {
+		if strings.Contains(m, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// readLegacySwitchState 读一台老协议开关的全部可写 bool 属性，组装成**三层**状态。
+//
+// 三层形态 `{"switch": {"<实例名>": {"power": bool}}}` 是平台按实例落库的唯一形状
+// （主开关实例名 = switch，指示灯 = indicator_light_on）。一次 get_prop 把
+// power / wifi_led 一起读回来，两个实例各自更新 —— 这样物理按了指示灯平台也知道。
+func readLegacySwitchState(ctx *plugin.Context, d miioDevice, external string) (map[string]any, error) {
+	lp := legacyPropsOf(d.Model)
+	if lp == nil {
+		return nil, errors.New("型号不在老协议表里")
+	}
+	tok, _, terr := ctx.VaultBlobOpenDevice("miio_token", external)
+	if terr != nil || len(tok) != 16 {
+		return nil, errors.New("设备 token 不可用")
+	}
+	names := make([]string, 0, len(lp))
+	seen := map[string]bool{}
+	type slot struct {
+		siid int
+		prop string
+	}
+	slots := make([]slot, 0, len(lp))
+	for key, e := range lp {
+		if !e.Setter || e.Prop == "" || seen[e.Prop] {
+			continue
+		}
+		siid, _, ok := parseLegacyKey(key)
+		if !ok {
+			continue
+		}
+		seen[e.Prop] = true
+		names = append(names, e.Prop)
+		slots = append(slots, slot{siid: siid, prop: e.Prop})
+	}
+	if len(names) == 0 {
+		return nil, errors.New("没有可读的可写属性")
+	}
+	got, err := legacyGetProp(ctx, d, tok, names)
+	if err != nil {
+		return nil, err
+	}
+	inner := map[string]any{}
+	for _, sl := range slots {
+		on, ok := legacyPowerValue(got[sl.prop])
+		if !ok {
+			continue
+		}
+		inst := svcInstanceNameFor(sl.siid, sl.prop)
+		if inst == "" {
+			inst = "switch" // 主开关：历史形态，实例名 = 能力名
+		}
+		inner[inst] = map[string]any{"power": on}
+	}
+	if len(inner) == 0 {
+		return nil, errors.New("读不到任何开关真值")
+	}
+	return map[string]any{"switch": inner}, nil
+}
+
 // isSensorLikeModel 判断型号是否属于"只读传感器"（需要周期读取而不是等下命令）。
 //
 // 判据用型号里的稳定词根：sensor / magnet / motion / leak / smoke / gas ——
@@ -1150,6 +1257,14 @@ func hasAccess(list []string, want string) bool {
 //	· 3 台设备 → 每轮 2 台（几乎立刻全覆盖）
 //	· 11 台    → 每轮 3 台（约 3 轮 = 15 分钟覆盖一遍，比 55 分钟好 3.7 倍）
 //	· 30 台    → 每轮 6 台（封顶，避免拖垮同步）
+// switchPollBudget 是每轮"老协议开关类"状态轮询的台数上限。
+//
+// 定得比 statePollBudget 宽：开关读的是局域网 get_prop（实测 40ms 级），
+// 与云端读传感器（数百毫秒）不是一个量级；而且开关状态是**用户直接看、
+// 直接点**的那一格，读到旧值就会让点击方向错（用户报的"假动作"）。
+// 真正的安全阀仍是 overBudget() 的 20s 墙钟上限。
+const switchPollBudget = 8
+
 func statePollBudget(deviceCount int) int {
 	n := deviceCount / 3
 	if n < 2 {
