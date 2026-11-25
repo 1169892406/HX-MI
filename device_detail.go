@@ -274,6 +274,16 @@ func deviceDetailTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessag
 				"name":        name, "group": svcName, "kind": "prop",
 				"siid": svc.IID, "piid": pr.IID, "format": pr.Format, "unit": specUnitSymbol(pr.Unit),
 				"primary": primary,
+				/*
+				 * platform_instance：**平台能力实例名**（2026-11-25）。
+				 *
+				 * 插件内部一直有两套命名：detail 用 siid.piid（2.1/3.1），
+				 * 平台能力实例用「服务短名_属性名」（switch / indicator_light_on）。
+				 * 前端拿平台实例去查状态行，与插件回报的实例名对不上 ⇒ 指示灯「未知」。
+				 * 这里把平台口径一并给出，前端不必再靠 name 猜。
+				 * 生成规则与 cloud_sync 的 buildSpecControls 严格一致。
+				 */
+				"platform_instance": platformInstanceOf(svc, pr, primary),
 			})
 		}
 	}
@@ -406,4 +416,28 @@ func deviceDetailTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessag
 		}
 	}
 	return json.Marshal(out)
+}
+
+// platformInstanceOf 复刻 cloud_sync 的实例命名口径（两处必须一致，否则状态写错行）。
+//
+//	· 主开关（第一个 on）→ 能力名本身（如 switch）
+//	· 其余 → 「服务短名_属性名」（如 indicator_light_on / microphone_mute）
+func platformInstanceOf(svc miotService, pr miotProperty, primary bool) string {
+	if primary {
+		return "switch"
+	}
+	// ★ 2026-11-25 装机实测回归：MIoT URN 的服务段**自带连字符**
+	// （`urn:miot-spec-v2:service:indicator-light:00008C`），actionNameOf 原样返回
+	// `indicator-light`。而配对（cloud_sync.buildSpecControls 744 行）用它生成
+	// instance_id 时**不做任何替换** ⇒ 平台 DB 里是 `indicator-light_on`？
+	// 不 —— 平台 DB 实测是 `indicator_light_on`（下划线）。真正原因：cloud_sync 的
+	// svcIID 也来自 actionNameOf，但**配对后平台侧**（或历史版本）把 `-` 归一成 `_`
+	// 才落库。两边必须逐字对齐平台 DB，否则 App/PC 按实例名查状态行永远查不到。
+	// 修复：与平台 DB 同口径，服务短名与属性短名统一 `-` → `_`。
+	svcShort := strings.ReplaceAll(actionNameOf(svc.Type), "-", "_")
+	propShort := strings.ReplaceAll(actionNameOf(pr.Type), "-", "_")
+	if svcShort == "" || propShort == "" {
+		return ""
+	}
+	return svcShort + "_" + propShort
 }

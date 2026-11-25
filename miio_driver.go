@@ -1569,7 +1569,7 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 				if pr.Format != "bool" || !specQualifiedMatches(want, svc.Type, actionNameOf(pr.Type)) {
 					continue
 				}
-				return writeBoolProp(ctx, d, sessionID, ssecurity, deviceID, svc.IID, pr.IID, on, want)
+				return writeBoolProp(ctx, d, sessionID, ssecurity, deviceID, svc.IID, pr.IID, on, want, inst)
 			}
 		}
 		// ② 退化：宽松匹配，但**必须唯一**。多候选一律拒绝 —— 猜一个写下去，
@@ -1584,7 +1584,7 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 			}
 		}
 		if len(hits) == 1 {
-			return writeBoolProp(ctx, d, sessionID, ssecurity, deviceID, hits[0].iid, hits[0].piid, on, want)
+			return writeBoolProp(ctx, d, sessionID, ssecurity, deviceID, hits[0].iid, hits[0].piid, on, want, inst)
 		}
 		if len(hits) > 1 {
 			return fmt.Errorf("实例 %q 对应 %d 个可写属性，无法确定写哪一个（请用「服务名_属性名」形式的 instance_id）", want, len(hits))
@@ -1595,8 +1595,13 @@ func execSpecDriven(ctx *plugin.Context, d miioDevice, cmd miioCommand) error {
 }
 
 // writeBoolProp 往一个 bool 属性写值（云端 prop/set），并把 code≠0 当失败。
+//
+// ★ 2026-11-25 装机实测回归：写成功后**必须回报状态行**，否则平台命令通道
+// （App/PC 的正常路径）写了指示灯，状态行 `switch/indicator_light_on` 依旧
+// 不更新，界面恒「未知」。与 device_switch.go 的 publishSwitchStateRow 同一
+// 口径：实例名 = 平台能力实例（cmd.InstanceID 原样），值键 = power。
 func writeBoolProp(ctx *plugin.Context, d miioDevice, sessionID, ssecurity, deviceID string,
-	siid, piid int, on bool, label string) error {
+	siid, piid int, on bool, label string, instance string) error {
 	rows, perr := cloudRequestMIoTSpec(ctx, sessionID, ssecurity, deviceID, "prop/set",
 		[]map[string]any{{"did": d.ExternalID, "siid": siid, "piid": piid, "value": on}})
 	if perr != nil {
@@ -1606,6 +1611,18 @@ func writeBoolProp(ctx *plugin.Context, d miioDevice, sessionID, ssecurity, devi
 		if code, ok := r["code"].(float64); ok && int(code) != 0 {
 			return fmt.Errorf("设备拒绝写入 %s（siid=%d piid=%d code=%d）", label, siid, piid, int(code))
 		}
+	}
+	stateVal := map[string]any{"power": on}
+	stateBody := map[string]any{"switch": stateVal}
+	if instance != "" {
+		stateBody = map[string]any{"switch": map[string]any{instance: stateVal}}
+	}
+	if perr := ctx.DeviceStatePublish(plugin.DeviceStateRequest{
+		ExternalID: d.ExternalID,
+		State:      stateBody,
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}); perr != nil {
+		ctx.LogWarn("hx-mi 规格开关状态回报失败（device=%s inst=%s）：%v", d.ExternalID, instance, perr)
 	}
 	return nil
 }

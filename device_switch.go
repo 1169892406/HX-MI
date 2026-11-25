@@ -38,16 +38,20 @@ import (
 
 const deviceSwitchTimeout = 12 * time.Second
 
+// switchInput 是 device_switch 工具的入参（提炼具名类型：
+// 状态回报 publishSwitchStateRow 需要复用同一结构，匿名结构无法跨函数引用）。
+type switchInput struct {
+	DID   string `json:"did"`
+	Name  string `json:"name"`
+	SIID  int    `json:"siid"`
+	PIID  int    `json:"piid"`
+	Value bool   `json:"value"`
+	// Primary 由前端告知这是不是主开关（device_detail 的 primary 字段原样带回）。
+	Primary bool `json:"primary"`
+}
+
 func deviceSwitchTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessage, error) {
-	var in struct {
-		DID   string `json:"did"`
-		Name  string `json:"name"`
-		SIID  int    `json:"siid"`
-		PIID  int    `json:"piid"`
-		Value bool   `json:"value"`
-		// Primary 由前端告知这是不是主开关（device_detail 的 primary 字段原样带回）。
-		Primary bool `json:"primary"`
-	}
+	var in switchInput
 	if len(args) > 0 {
 		_ = json.Unmarshal(args, &in)
 	}
@@ -132,9 +136,12 @@ func deviceSwitchTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessag
 					if got, gerr := legacyGetProp(ctx, d, tok2, []string{entry.Prop}); gerr == nil {
 						if on, ok2 := legacyPowerValue(got[entry.Prop]); ok2 {
 							out["read_back"] = on
+							// 回读成功 ⇒ 用设备真值回报状态行（而不是我写入的值）。
+							in.Value = on
 						}
 					}
 				}
+				publishSwitchStateRow(ctx, d, in)
 				return json.Marshal(out)
 			}
 		} else if ok && !entry.Setter {
@@ -249,31 +256,7 @@ func deviceSwitchTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessag
 	 * 现在：写哪个实例就报哪个实例 —— 主开关报 switch，指示灯报
 	 * indicator_light_on（实例名与 device_detail/capabilities 完全一致）。
 	 */
-	instance := ""
-	if !in.Primary {
-		// 实例名与 cloud_sync 的命名口径一致：服务短名_属性名（indicator_light_on）。
-		if lp := legacyPropsOf(d.Model); lp != nil {
-			if e, ok := lp[fmt.Sprintf("%d.%d", in.SIID, in.PIID)]; ok && e.Prop != "" {
-				instance = e.Prop // wifi_led
-				instance = svcInstanceNameFor(in.SIID, e.Prop)
-			}
-		}
-		if instance == "" {
-			instance = fmt.Sprintf("svc%d_%s", in.SIID, "on")
-		}
-	}
-	stateVal := map[string]any{"power": in.Value}
-	stateBody := map[string]any{"switch": stateVal}
-	if instance != "" {
-		stateBody = map[string]any{"switch": map[string]any{instance: stateVal}}
-	}
-	if perr := ctx.DeviceStatePublish(plugin.DeviceStateRequest{
-		ExternalID: d.ExternalID,
-		State:      stateBody,
-		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
-	}); perr != nil {
-		ctx.LogWarn("hx-mi 开关状态回报失败（device=%s inst=%s）：%v", d.ExternalID, instance, perr)
-	}
+	publishSwitchStateRow(ctx, d, in)
 	return json.Marshal(out)
 }
 
@@ -522,6 +505,39 @@ func deviceControlTool(ctx *plugin.Context, args json.RawMessage) (json.RawMessa
 		out["value"] = in.Value
 	}
 	return json.Marshal(out)
+}
+
+// publishSwitchStateRow 把某次开关写入的结果回报成平台状态行。
+//
+// ★ 2026-11-25 装机实测回归：legacy（老协议）分支成功后直接 return，跳过了
+// 函数尾部的状态回报块 —— 指示灯实际写成功了（read_back=true），但平台状态行
+// 里 `switch/indicator_light_on` 永远不出现，App/PC 界面恒「未知」。
+// 抽成函数让 legacy / MIoT 两条写路径共用同一份回报逻辑，不再漏。
+func publishSwitchStateRow(ctx *plugin.Context, d miioDevice, in switchInput) {
+	instance := ""
+	if !in.Primary {
+		// 实例名与 cloud_sync 的命名口径一致：服务短名_属性名（indicator_light_on）。
+		if lp := legacyPropsOf(d.Model); lp != nil {
+			if e, ok := lp[fmt.Sprintf("%d.%d", in.SIID, in.PIID)]; ok && e.Prop != "" {
+				instance = svcInstanceNameFor(in.SIID, e.Prop)
+			}
+		}
+		if instance == "" {
+			instance = fmt.Sprintf("svc%d_%s", in.SIID, "on")
+		}
+	}
+	stateVal := map[string]any{"power": in.Value}
+	stateBody := map[string]any{"switch": stateVal}
+	if instance != "" {
+		stateBody = map[string]any{"switch": map[string]any{instance: stateVal}}
+	}
+	if perr := ctx.DeviceStatePublish(plugin.DeviceStateRequest{
+		ExternalID: d.ExternalID,
+		State:      stateBody,
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}); perr != nil {
+		ctx.LogWarn("hx-mi 开关状态回报失败（device=%s inst=%s）：%v", d.ExternalID, instance, perr)
+	}
 }
 
 // svcInstanceNameFor 复刻 cloud_sync 里的实例命名口径：
