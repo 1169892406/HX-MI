@@ -96,6 +96,100 @@
   var DETAIL_CACHE_KEY = 'hxmi.devDetail.v1';
   var DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
 
+  /*
+   * ★★★ 2026-11-26（用户「这个每次为啥还需要读取啊，这个控制是一直不变的啊，
+   * 需要读取啥啊，每个设备点击进去都要读取 3-5s 垃圾代码」）：
+   *
+   * 把**规格（controls/sensors）**与**实时值（values）**分开缓存。
+   *
+   * 为什么能分开：`device_detail` 一次返回两样东西 ——
+   *   · 规格：型号决定，**永远不变**（同一个 chuangmi.plug.m3 永远是那几个属性）；
+   *   · 实时值：每次都要问设备（局域网/云端往返，3~5s 就是它）。
+   * 而原来的缓存是**整台设备一个 key**：没点过的设备就是零命中 ⇒ 每台都等 3-5s，
+   * 哪怕同型号的上一台刚刚才读过、规格一个字节都没变。
+   *
+   * 现在按 **model** 存规格（24h），按 did 存实时值（5min）：
+   *   · 同型号的第二台起，点开**立刻出控件行**（值先显「—」），后台补值；
+   *   · 换设备/重开插件页也不必再等规格那一段。
+   */
+  var SPEC_CACHE_KEY = 'hxmi.spec.v1';
+  var SPEC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  var specCache = {};
+
+  function readSpecStore() {
+    try {
+      var raw = localStorage.getItem(SPEC_CACHE_KEY);
+      var obj = raw ? JSON.parse(raw) : {};
+      return obj && typeof obj === 'object' ? obj : {};
+    } catch (e) { return {}; }
+  }
+
+  function writeSpecStore(store) {
+    try { localStorage.setItem(SPEC_CACHE_KEY, JSON.stringify(store)); } catch (e) {
+      // 配额/隐私模式：缓存是加速手段，写不进去不该打断任何功能
+    }
+  }
+
+  function putSpecCache(model, data) {
+    if (!model || !data || !data.controls) return;
+    var row = { at: Date.now(), controls: data.controls, sensors: data.sensors || [] };
+    specCache[model] = row;
+    var store = readSpecStore();
+    store[model] = row;
+    writeSpecStore(store);
+  }
+
+  function specOf(model) {
+    if (!model) return null;
+    var row = specCache[model];
+    if (!row) {
+      var store = readSpecStore();
+      row = store[model];
+      if (row) specCache[model] = row;
+    }
+    if (!row || !row.at) return null;
+    if (Date.now() - row.at > SPEC_CACHE_TTL_MS) return null; // 过期就让它重新取一次
+    return row;
+  }
+
+  function hydrateSpecCache() {
+    specCache = readSpecStore() || {};
+  }
+
+  /*
+   * 规格**串行预热**（2026-11-26）。
+   *
+   * 背景：同型号第一次点开仍要读一次 device_detail（3~5s，是设备/云端的往返，
+   * 不是 JS 慢）。设备列表一渲染出来就在后台**一台一台**把规格读回来，
+   * 用户点开时通常已经命中。
+   *
+   * 三条纪律（都是踩过的坑）：
+   *   · **串行 + 间隔**：不能并发。wasm 单线程，并发把排队时间记进各自预算，
+   *     叠几台就撞 30s 上限把实例打死（2026-11-22 因为这个删过一次预热）。
+   *   · **用户一动手就取消**：`prefetchToken` 自增即作废本轮 —— 否则用户点击
+   *     的请求会排在预热后面，反而更慢。
+   *   · **失败静默**：预热是锦上添花，失败不提示、不重试，等用户点开时再读。
+   */
+  var prefetchToken = 0;
+
+  function cancelPrefetch() { prefetchToken++; }
+
+  function prefetchSpecs(ds) {
+    var mine = ++prefetchToken;
+    var i = 0;
+    function step() {
+      if (mine !== prefetchToken) return;            // 被用户操作或下一轮列表取代
+      while (i < ds.length && (!ds[i] || !ds[i].did || specOf(ds[i].model))) i++;
+      if (i >= ds.length) return;
+      var d = ds[i++];
+      rpc('plugin.tool.call', { tool: 'device_detail', args: { did: d.did, name: d.name } })
+        .then(function (res) { if (!failed(res)) putSpecCache(d.model, res); })
+        .catch(function () { /* 预热失败不打扰 */ })
+        .then(function () { setTimeout(step, 900); });
+    }
+    setTimeout(step, 1500);   // 先让列表与首屏渲染完
+  }
+
   function readDetailCacheStore() {
     try {
       var raw = localStorage.getItem(DETAIL_CACHE_KEY);
@@ -277,6 +371,7 @@
 
   // 启动即恢复上次的详情缓存：再点进同一台设备不用重新读（见 loadDeviceDetail）
   hydrateDetailCache();
+  hydrateSpecCache();
 
   window.addEventListener('message', onWindowMessage);
 
@@ -1411,6 +1506,9 @@
       list = fList;
     }
 
+    // 列表一出来就在后台把各型号规格读回来（串行；用户一点即取消，见 prefetchSpecs）
+    prefetchSpecs(list);
+
     var tiles = el('res-tiles');
     tiles.innerHTML = '';
     var nOnline = 0, nOffline = 0;
@@ -1622,6 +1720,7 @@
       detailQueued = d;
       return;
     }
+    cancelPrefetch();   // 用户动手了：预热让路，别让点击排在预热后面
     detailInFlight = true;
     devDetailPending[key] = true;
     rpc('plugin.tool.call', { tool: 'device_detail', args: { did: d.did, name: d.name } })
@@ -1632,6 +1731,8 @@
           if (!cached) devDetailCache[key] = { error: failText(res) };
         } else {
           putDetailCache(key, res);
+          // 规格按**型号**再存一份（同型号的下一台因此秒开，见 SPEC_CACHE_KEY 注释）
+          putSpecCache(d.model, res);
         }
         repaintDetailIfCurrent(d);
         scheduleHeight();
@@ -2095,6 +2196,18 @@
     var dkey = d.did || d.name || '';
     loadDeviceDetail(d);
     var detail = devDetailCache[dkey];
+    /*
+     * ★ 2026-11-26：本设备没缓存，但**同型号**的规格在 ⇒ 立刻按规格画出控件行
+     * （值先显「—」），实时值由下面的 loadDeviceDetail 在后台补齐后重渲染。
+     *
+     * 这样"第一次点某个型号"仍然要等一次（规格只能从设备读），
+     * 但同型号的第二台起、以及重开插件页之后，点开就是**立刻**有控制项的，
+     * 不必对着「首次读取规格与实时值…」那块空白等 3-5 秒。
+     */
+    if (!detail) {
+      var spec = specOf(d.model);
+      if (spec) detail = { controls: spec.controls, sensors: spec.sensors, values: {}, specOnly: true };
+    }
     var allControls = (detail && detail.controls) || [];
     var sensors = (detail && detail.sensors) || [];
     var values = (detail && detail.values) || {};
@@ -2165,7 +2278,7 @@
     if (!detail) {
       var pWait = document.createElement('p');
       pWait.className = 'muted small';
-      pWait.textContent = '首次读取规格与实时值…（之后点开即显示）';
+      pWait.textContent = '首次读取该型号规格…（同型号之后点开即显示）';
       panes.ctl.appendChild(pWait);
     } else if (detail.error) {
       var pErr = document.createElement('p');
